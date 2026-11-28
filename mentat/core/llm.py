@@ -4,12 +4,14 @@ import json
 import re
 import types
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import requests
 from openai import BadRequestError, OpenAI
 
 from mentat.core import config
+
+_DEFAULT_REQUESTS_POST = requests.post
 
 
 @dataclass(frozen=True)
@@ -74,9 +76,11 @@ class OllamaChatCompletions:
         if normalized.endswith("/api"):
             normalized = normalized[:-len("/api")]
         self.base_url = normalized
+        self._session = requests.Session()
 
     def create(self, model: str, messages: List[Dict[str, str]], **kwargs: Any) -> Any:
         request_kwargs = dict(kwargs)
+        stream = bool(request_kwargs.pop("stream", False))
         response_format = request_kwargs.pop("response_format", None)
         max_tokens = request_kwargs.pop("max_tokens", None)
         temperature = request_kwargs.pop("temperature", None)
@@ -86,7 +90,7 @@ class OllamaChatCompletions:
         payload: Dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "stream": False,
+            "stream": stream,
             "think": config.OLLAMA_THINK,
         }
         if response_format == {"type": "json_object"}:
@@ -106,7 +110,28 @@ class OllamaChatCompletions:
             payload["options"] = options
 
         url = f"{self.base_url}/api/chat"
-        response = requests.post(url, json=payload, timeout=config.LLM_REQUEST_TIMEOUT)
+        post_fn = self._session.post if requests.post is _DEFAULT_REQUESTS_POST else requests.post
+        if stream:
+            response = post_fn(url, json=payload, timeout=config.LLM_REQUEST_TIMEOUT, stream=True)
+            response.raise_for_status()
+
+            def _iter_chunks() -> Iterator[Any]:
+                try:
+                    for raw_line in response.iter_lines(decode_unicode=True):
+                        if not raw_line:
+                            continue
+                        data = json.loads(raw_line)
+                        piece = data.get("message", {}).get("content", "")
+                        if piece:
+                            yield types.SimpleNamespace(
+                                choices=[types.SimpleNamespace(delta=types.SimpleNamespace(content=piece))]
+                            )
+                finally:
+                    response.close()
+
+            return _iter_chunks()
+
+        response = post_fn(url, json=payload, timeout=config.LLM_REQUEST_TIMEOUT)
         response.raise_for_status()
         data = response.json()
         content = data.get("message", {}).get("content", "")
@@ -127,6 +152,58 @@ class OllamaChatClient:
 def complete(client: Any, model: str, messages: List[Dict[str, str]], **kwargs: Any) -> str:
     """Return plain text from an OpenAI-compatible chat completion."""
     return _completion_result(client, model, messages, **kwargs).text
+
+
+def complete_stream(
+    client: Any,
+    model: str,
+    messages: List[Dict[str, str]],
+    on_delta: Optional[Callable[[str], None]] = None,
+    **kwargs: Any,
+) -> str:
+    """Stream text deltas from an OpenAI-compatible or Ollama client, with safe non-streaming fallback."""
+    if on_delta is None:
+        return complete(client, model, messages, **kwargs)
+
+    try:
+        stream_response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            stream=True,
+            **kwargs,
+        )
+    except TypeError:
+        text = complete(client, model, messages, **kwargs)
+        if text:
+            on_delta(text)
+        return text
+
+    # Fallback if a mock/custom client returned a full non-streaming completion object
+    if hasattr(stream_response, "choices"):
+        text = message_text(stream_response.choices[0].message)
+        if text:
+            on_delta(text)
+        return text
+
+    content_parts: List[str] = []
+    reasoning_parts: List[str] = []
+    for chunk in stream_response:
+        choices = getattr(chunk, "choices", None)
+        if not choices:
+            continue
+        delta = getattr(choices[0], "delta", None)
+        if delta is None:
+            continue
+        piece = getattr(delta, "content", None)
+        if piece:
+            content_parts.append(piece)
+            on_delta(piece)
+            continue
+        reasoning_piece = getattr(delta, "reasoning", None)
+        if isinstance(reasoning_piece, str) and reasoning_piece:
+            reasoning_parts.append(reasoning_piece)
+
+    return "".join(content_parts) if content_parts else "".join(reasoning_parts)
 
 
 def _parse_json_text(text: str) -> Any:

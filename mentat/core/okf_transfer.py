@@ -12,6 +12,9 @@ import unicodedata
 
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
 from .config import OKF_EXPORT_ACTOR, OKF_EXPORT_ENABLED, OKF_EXPORT_PATH
 from .journal_transfer import TransferResult
 from .private_files import ensure_private_directory, open_private_text
@@ -179,8 +182,9 @@ def memory_to_okf(
 
 
 def _document_text(frontmatter: Dict[str, Any], body: str) -> str:
-    yaml_text = yaml.safe_dump(
+    yaml_text = yaml.dump(
         frontmatter,
+        Dumper=_YAML_DUMPER,
         allow_unicode=True,
         default_flow_style=False,
         sort_keys=False,
@@ -324,7 +328,7 @@ def _split_document(text: str) -> Tuple[Optional[Dict[str, Any]], str]:
     if closing == -1:
         return None, text
     try:
-        loaded = yaml.safe_load(text[4:closing])
+        loaded = yaml.load(text[4:closing], Loader=_YAML_LOADER)
     except yaml.YAMLError:
         return None, text
     normalized = _json_safe(loaded) if isinstance(loaded, dict) else None
@@ -338,12 +342,15 @@ def _bundle_markdown_files(bundle: Path) -> Iterable[Path]:
     )
 
 
-def validate_okf_bundle(bundle: Path) -> List[str]:
-    """Return conformance errors for an OKF v0.2 bundle."""
+def _validate_and_parse_okf_bundle(
+    bundle: Path,
+) -> Tuple[List[str], List[Tuple[Path, Dict[str, Any], str]]]:
+    """Validate an OKF v0.2 bundle and return (errors, parsed_concept_files) in a single pass."""
     bundle = Path(bundle)
     if not bundle.is_dir():
-        return [f"Bundle directory does not exist: {bundle}"]
+        return [f"Bundle directory does not exist: {bundle}"], []
     errors = []
+    parsed_concepts: List[Tuple[Path, Dict[str, Any], str]] = []
     for path in _bundle_markdown_files(bundle):
         relative = path.relative_to(bundle).as_posix()
         try:
@@ -386,6 +393,14 @@ def validate_okf_bundle(bundle: Path) -> List[str]:
         concept_type = frontmatter.get("type")
         if not isinstance(concept_type, str) or not concept_type.strip():
             errors.append(f"{relative}: missing non-empty type")
+            continue
+        parsed_concepts.append((path, frontmatter, body))
+    return errors, parsed_concepts
+
+
+def validate_okf_bundle(bundle: Path) -> List[str]:
+    """Return conformance errors for an OKF v0.2 bundle."""
+    errors, _parsed = _validate_and_parse_okf_bundle(bundle)
     return errors
 
 
@@ -414,7 +429,7 @@ def import_okf(
 ) -> TransferResult:
     """Import OKF concepts as searchable memories without executing bundle code."""
     bundle = Path(bundle).expanduser().resolve()
-    validation_errors = validate_okf_bundle(bundle)
+    validation_errors, parsed_concepts = _validate_and_parse_okf_bundle(bundle)
     if validation_errors:
         raise ValueError("Invalid OKF bundle: " + "; ".join(validation_errors))
 
@@ -423,8 +438,7 @@ def import_okf(
         source=str(bundle),
         dry_run=dry_run,
     )
-    for path in _concept_files(bundle):
-        frontmatter, body = _split_document(path.read_text(encoding="utf-8"))
+    for path, frontmatter, body in parsed_concepts:
         if frontmatter is None:
             result.errors += 1
             continue

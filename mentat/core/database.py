@@ -1,3 +1,4 @@
+import array
 import os
 import re
 import sqlite3
@@ -6,7 +7,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from typing import Optional, List, Dict, Any, Tuple, Union, Callable, Generator
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # Import centralized configuration
 from .config import (
@@ -47,6 +48,14 @@ class DatabasePool:
                         timeout=DATABASE_TIMEOUT
                     )
                     conn.row_factory = sqlite3.Row  # Enable row factory for better access
+                    try:
+                        conn.execute("PRAGMA journal_mode=WAL")
+                        conn.execute("PRAGMA synchronous=NORMAL")
+                        conn.execute("PRAGMA temp_store=MEMORY")
+                        conn.execute("PRAGMA cache_size=-16000")
+                        conn.execute("PRAGMA mmap_size=268435456")
+                    except sqlite3.Error:
+                        pass
             
             yield conn
         except Exception as e:
@@ -56,7 +65,8 @@ class DatabasePool:
         finally:
             if conn:
                 try:
-                    conn.commit()  # Commit any pending changes
+                    if conn.in_transaction:
+                        conn.commit()  # Commit only when there are pending writes
                     with self._lock:
                         if len(self._connections) < self.max_connections:
                             self._connections.append(conn)
@@ -78,6 +88,10 @@ class DatabasePool:
 class MemoryDatabase:
     def __init__(self, db_path=None):
         self.db_pool = DatabasePool(db_path)
+        self._emb_lock = threading.Lock()
+        self._emb_ids = None
+        self._emb_matrix = None
+        self._emb_dim = None
         self.init_database()
     
     def init_database(self):
@@ -118,6 +132,8 @@ class MemoryDatabase:
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_memories_user_id ON memories(user_id)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_memories_command_type ON memories(command_type)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_memories_timestamp ON memories(timestamp)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_memories_user_type_ts ON memories(user_id, command_type, timestamp DESC)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_mem_embeddings_memory_id ON mem_embeddings(memory_id)')
 
     
     def save_memory(
@@ -252,16 +268,87 @@ class MemoryDatabase:
                 })
             return memories
     
+    def _invalidate_embedding_cache(self):
+        """Clear cached in-memory embedding matrix."""
+        with self._emb_lock:
+            self._emb_ids = None
+            self._emb_matrix = None
+            self._emb_dim = None
+
+    @staticmethod
+    def _decode_embedding(raw, np_module):
+        """Decode an embedding stored either as float32 BLOB or legacy JSON text."""
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            return np_module.frombuffer(raw, dtype=np_module.float32)
+        return np_module.asarray(json.loads(raw), dtype=np_module.float32)
+
+    def _get_embedding_matrix(self, np_module):
+        """Return cached (memory_ids, unit-normalized float32 matrix), loading once."""
+        with self._emb_lock:
+            if self._emb_ids is not None and self._emb_matrix is not None:
+                return self._emb_ids, self._emb_matrix
+
+        with self.db_pool.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT memory_id, embedding FROM mem_embeddings")
+            rows = cursor.fetchall()
+
+        if not rows:
+            empty_ids = np_module.empty(0, dtype=np_module.int64)
+            empty_mat = np_module.empty((0, 0), dtype=np_module.float32)
+            with self._emb_lock:
+                self._emb_ids = empty_ids
+                self._emb_matrix = empty_mat
+                self._emb_dim = 0
+            return empty_ids, empty_mat
+
+        ids_list = []
+        vecs = []
+        for mem_id, raw_emb in rows:
+            vec = self._decode_embedding(raw_emb, np_module)
+            ids_list.append(mem_id)
+            vecs.append(vec)
+
+        ids_arr = np_module.asarray(ids_list, dtype=np_module.int64)
+        matrix = np_module.vstack(vecs).astype(np_module.float32, copy=False)
+        norms = np_module.linalg.norm(matrix, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        matrix = matrix / norms
+
+        with self._emb_lock:
+            self._emb_ids = ids_arr
+            self._emb_matrix = matrix
+            self._emb_dim = matrix.shape[1]
+        return ids_arr, matrix
+
     def save_embedding(self, memory_id, embedding):
-        """Save an embedding for a memory"""
+        """Save an embedding for a memory as a compact float32 BLOB."""
         try:
-            embedding_json = json.dumps(embedding)
+            embedding_blob = array.array("f", embedding).tobytes()
             with self.db_pool.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute('''
                     INSERT INTO mem_embeddings (memory_id, embedding)
                     VALUES (?, ?)
-                ''', (memory_id, embedding_json))
+                ''', (memory_id, sqlite3.Binary(embedding_blob)))
+            with self._emb_lock:
+                if self._emb_ids is not None and self._emb_matrix is not None:
+                    import numpy as np
+                    vec = np.asarray(embedding, dtype=np.float32)
+                    norm = float(np.linalg.norm(vec))
+                    if norm > 0:
+                        vec = vec / norm
+                    if self._emb_ids.size == 0:
+                        self._emb_ids = np.asarray([memory_id], dtype=np.int64)
+                        self._emb_matrix = vec.reshape(1, -1)
+                        self._emb_dim = vec.shape[0]
+                    elif self._emb_dim == vec.shape[0]:
+                        self._emb_ids = np.append(self._emb_ids, np.int64(memory_id))
+                        self._emb_matrix = np.vstack((self._emb_matrix, vec.reshape(1, -1)))
+                    else:
+                        self._emb_ids = None
+                        self._emb_matrix = None
+                        self._emb_dim = None
         except Exception as e:
             raise Exception(f"Could not save embedding: {e}")
     
@@ -676,32 +763,35 @@ class MemoryDatabase:
             return self.comprehensive_search(user_id, query)
     
     def brute_sem_search(self, q_emb, k=8, min_similarity=PROJECT_SEARCH_MIN_SIMILARITY):
-        """Brute force semantic search with minimum similarity threshold. Returns list of (memory_id, similarity) tuples."""
+        """Fast NumPy cosine similarity search over cached normalized embeddings. Returns list of (memory_id, similarity) tuples."""
         try:
             import numpy as np
-            import pandas as pd
-            from scipy.spatial.distance import cdist
 
-            with self.db_pool.get_connection() as conn:
-                df = pd.read_sql("SELECT memory_id, embedding FROM mem_embeddings", conn)
-            if df.empty:
+            ids, matrix = self._get_embedding_matrix(np)
+            if ids.size == 0:
                 return []
-            M = np.vstack(df.embedding.apply(lambda x: np.array(json.loads(x))))
-            d = cdist([q_emb], M, metric="cosine")[0]
-            similarities = 1 - d  # Convert distance to similarity
-            
-            # Filter by minimum similarity
-            valid_indices = similarities >= min_similarity
-            if not any(valid_indices):
-                return []  # No results meet the threshold
-            
-            # Get top k results that meet the threshold
-            top_indices = np.where(valid_indices)[0]
-            top_similarities = similarities[top_indices]
-            top_k_indices = top_indices[np.argsort(top_similarities)[::-1][:k]]
-            
-            # Return list of (memory_id, similarity)
-            return list(zip(df.iloc[top_k_indices].memory_id.tolist(), top_similarities[np.argsort(top_similarities)[::-1][:k]].tolist()))
+
+            q = np.asarray(q_emb, dtype=np.float32)
+            q_norm = float(np.linalg.norm(q))
+            if q_norm == 0.0:
+                return []
+            q = q / q_norm
+
+            similarities = matrix @ q
+            valid_indices = np.flatnonzero(similarities >= min_similarity)
+            if valid_indices.size == 0:
+                return []
+
+            valid_sims = similarities[valid_indices]
+            if valid_indices.size > k:
+                part_idx = np.argpartition(valid_sims, -k)[-k:]
+                order = part_idx[np.argsort(valid_sims[part_idx])[::-1]]
+            else:
+                order = np.argsort(valid_sims)[::-1][:k]
+
+            top_indices = valid_indices[order]
+            top_sims = valid_sims[order]
+            return list(zip(ids[top_indices].tolist(), top_sims.tolist()))
         except Exception as e:
             raise Exception(f"Semantic search failed: {e}")
     
@@ -781,6 +871,7 @@ class MemoryDatabase:
                     INSERT INTO memories_fts (content, tags, user_id)
                     SELECT content, tags, user_id FROM memories WHERE user_id = ?
                 ''', (user_id,))
+                self._invalidate_embedding_cache()
                 
                 return {
                     'id': memory[0],
@@ -892,11 +983,7 @@ class MemoryDatabase:
             with self.db_pool.get_connection() as conn:
                 cursor = conn.cursor()
                 
-                # Get total memories for user
-                cursor.execute('SELECT COUNT(*) FROM memories WHERE user_id = ?', (user_id,))
-                total_memories = cursor.fetchone()[0]
-                
-                # Get memories by type
+                # Get memories by type in one query and sum for total
                 cursor.execute('''
                     SELECT command_type, COUNT(*) 
                     FROM memories 
@@ -904,6 +991,7 @@ class MemoryDatabase:
                     GROUP BY command_type
                 ''', (user_id,))
                 type_counts = cursor.fetchall()
+                total_memories = sum(row[1] for row in type_counts)
                 
                 return {
                     'total_memories': total_memories,
@@ -1065,6 +1153,25 @@ class MemoryDatabase:
         except Exception as e:
             raise Exception(f"Content type search failed: {e}")
     
+    def save_embeddings_batch(self, items: List[Tuple[int, Any]]) -> None:
+        """Save multiple (memory_id, embedding) pairs in a single SQLite transaction."""
+        if not items:
+            return
+        try:
+            rows = [
+                (mem_id, sqlite3.Binary(array.array("f", emb).tobytes()))
+                for mem_id, emb in items
+            ]
+            with self.db_pool.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.executemany(
+                    'INSERT INTO mem_embeddings (memory_id, embedding) VALUES (?, ?)',
+                    rows,
+                )
+            self._invalidate_embedding_cache()
+        except Exception as e:
+            raise Exception(f"Could not save embeddings batch: {e}")
+
     def backfill_embeddings(self, embedding_generator_func):
         """Backfill embeddings for existing memories"""
         try:
@@ -1081,11 +1188,13 @@ class MemoryDatabase:
             if not to_embed:
                 return 0, "All memories already have embeddings!"
             
-            # Generate embeddings for memories that don't have them
+            # Generate embeddings for memories that don't have them and insert in one transaction
+            batch = []
             for mem_id, content in to_embed:
                 embedding = embedding_generator_func(content)
                 if embedding:
-                    self.save_embedding(mem_id, embedding)
+                    batch.append((mem_id, embedding))
+            self.save_embeddings_batch(batch)
             
             return len(to_embed), f"Backfilled {len(to_embed)} embeddings!"
         except Exception as e:
@@ -1125,7 +1234,8 @@ class MemoryDatabase:
                 cursor = conn.cursor()
                 cursor.execute('DELETE FROM mem_embeddings')
                 conn.commit()
-                return True
+            self._invalidate_embedding_cache()
+            return True
         except Exception as e:
             raise Exception(f"Failed to clear embeddings: {e}")
     
@@ -1140,10 +1250,12 @@ class MemoryDatabase:
         try:
             with self.db_pool.get_connection() as conn:
                 cursor = conn.cursor()
-                # Search all memories for actionable items in metadata, ordered by timestamp DESC for chronological view
+                # Pre-filter in SQL to only rows whose metadata contains actionable_items
                 cursor.execute('''
                     SELECT id, content, metadata, tags, timestamp, command_type FROM memories 
-                    WHERE user_id = ? 
+                    WHERE user_id = ?
+                      AND metadata IS NOT NULL
+                      AND metadata LIKE '%"actionable_items"%'
                     ORDER BY timestamp DESC
                     LIMIT ?
                 ''', (user_id, limit * 10))  # Fetch more to ensure enough todos after filtering
@@ -1327,8 +1439,8 @@ class MemoryDatabase:
             with self.db_pool.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    'SELECT id, metadata FROM memories WHERE user_id = ?',
-                    (user_id,)
+                    'SELECT id, metadata FROM memories WHERE user_id = ? AND metadata IS NOT NULL AND metadata LIKE ?',
+                    (user_id, f'%{todo_id}%')
                 )
 
                 for memory_id, metadata in cursor.fetchall():
@@ -1561,25 +1673,47 @@ class MemoryDatabase:
         except Exception:
             return {'links': [], 'ideas': [], 'questions': [], 'thoughts': [], 'insights': [], 'notes': [], 'goals': [], 'all_content': []}
 
+    @staticmethod
+    def _iso_date_bounds(start_date: Optional[str], end_date: Optional[str]) -> Optional[Tuple[str, str]]:
+        """Return index-friendly [start, end_exclusive) bounds for YYYY-MM-DD dates."""
+        if not start_date or not end_date:
+            return None
+        try:
+            start_dt = datetime.strptime(start_date[:10], "%Y-%m-%d")
+            end_dt = datetime.strptime(end_date[:10], "%Y-%m-%d") + timedelta(days=1)
+            return start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+
     def search_by_timeframe(self, user_id, query=None, start_date=None, end_date=None, k=GENERAL_SEARCH_K):
         """Search memories within a specific date range, with optional query"""
         try:
             with self.db_pool.get_connection() as conn:
                 cursor = conn.cursor()
+                iso_bounds = self._iso_date_bounds(start_date, end_date)
                 
                 # Build query based on what's provided
                 if query:
                     # Combined search with date range if both provided
                     if start_date and end_date:
-                        # Get all memories in date range first
-                        cursor.execute('''
-                            SELECT id, content, command_type, tags, timestamp
-                            FROM memories 
-                            WHERE user_id = ? AND command_type != 'ai_response'
-                            AND date(timestamp) BETWEEN date(?) AND date(?)
-                            ORDER BY timestamp DESC
-                            LIMIT ?
-                        ''', (user_id, start_date, end_date, k * 2))  # Get more for filtering
+                        if iso_bounds:
+                            cursor.execute('''
+                                SELECT id, content, command_type, tags, timestamp
+                                FROM memories 
+                                WHERE user_id = ? AND command_type != 'ai_response'
+                                AND timestamp >= ? AND timestamp < ?
+                                ORDER BY timestamp DESC
+                                LIMIT ?
+                            ''', (user_id, iso_bounds[0], iso_bounds[1], k * 2))
+                        else:
+                            cursor.execute('''
+                                SELECT id, content, command_type, tags, timestamp
+                                FROM memories 
+                                WHERE user_id = ? AND command_type != 'ai_response'
+                                AND date(timestamp) BETWEEN date(?) AND date(?)
+                                ORDER BY timestamp DESC
+                                LIMIT ?
+                            ''', (user_id, start_date, end_date, k * 2))  # Get more for filtering
                         
                         results = cursor.fetchall()
                         
@@ -1622,14 +1756,24 @@ class MemoryDatabase:
                         return self.comprehensive_search(user_id, query)
                 else:
                     # Just date range without query
-                    cursor.execute('''
-                        SELECT id, content, command_type, tags, timestamp
-                        FROM memories 
-                        WHERE user_id = ? AND command_type != 'ai_response'
-                        AND date(timestamp) BETWEEN date(?) AND date(?)
-                        ORDER BY timestamp DESC
-                        LIMIT ?
-                    ''', (user_id, start_date, end_date, k))
+                    if iso_bounds:
+                        cursor.execute('''
+                            SELECT id, content, command_type, tags, timestamp
+                            FROM memories 
+                            WHERE user_id = ? AND command_type != 'ai_response'
+                            AND timestamp >= ? AND timestamp < ?
+                            ORDER BY timestamp DESC
+                            LIMIT ?
+                        ''', (user_id, iso_bounds[0], iso_bounds[1], k))
+                    else:
+                        cursor.execute('''
+                            SELECT id, content, command_type, tags, timestamp
+                            FROM memories 
+                            WHERE user_id = ? AND command_type != 'ai_response'
+                            AND date(timestamp) BETWEEN date(?) AND date(?)
+                            ORDER BY timestamp DESC
+                            LIMIT ?
+                        ''', (user_id, start_date, end_date, k))
                     
                     results = cursor.fetchall()
                 

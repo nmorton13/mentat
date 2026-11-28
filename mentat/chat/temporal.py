@@ -12,6 +12,28 @@ import re
 from typing import Optional, Dict, Any, Tuple
 
 
+_TEMPORAL_CUE_PATTERN = re.compile(
+    r"\b(?:"
+    r"(?:19|20)\d{2}"
+    r"|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?"
+    r"|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+    r"|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?"
+    r"|spring|summer|fall|autumn|winter"
+    r"|today|tonight|yesterday|tomorrow|ago|recent(?:ly)?|lately|earlier|previous|prior"
+    r"|week(?:s|end)?|month(?:s)?|year(?:s)?|day(?:s)?|quarter|q[1-4]"
+    r"|morning|afternoon|evening|night|midnight|noon"
+    r"|since|before|after|between|during|until|when|past|last|earlier"
+    r"|thanksgiving|easter|halloween|christmas|holiday|birthday|valentine"
+    r")\b|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b",
+    re.IGNORECASE,
+)
+
+
+def _has_temporal_cue(query: str) -> bool:
+    """Return True if the query contains any lexical cue that could indicate a timeframe."""
+    return bool(_TEMPORAL_CUE_PATTERN.search(query))
+
+
 def extract_temporal_intent(
     query: str, 
     model: Optional[str] = None, 
@@ -274,7 +296,18 @@ def extract_temporal_intent(
             "confidence": 0.90
         }
     
-    # If no patterns match, fall back to AI processing
+    # Skip the expensive LLM fallback when the query has no temporal cues at all.
+    if not _has_temporal_cue(query_lower):
+        return {
+            "has_temporal_intent": False,
+            "start_date": None,
+            "end_date": None,
+            "temporal_context": None,
+            "query_without_temporal": query,
+            "confidence": 0.95,
+        }
+
+    # If no deterministic patterns match, fall back to AI processing for complex temporal cues
     # Import here to avoid circular imports
     from ..core.ai import extract_temporal_intent_ai
     return extract_temporal_intent_ai(query, model=model, client=client)

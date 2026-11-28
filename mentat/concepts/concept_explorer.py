@@ -3,6 +3,7 @@ MENTAT ConceptExplorer Engine
 Intelligent concept exploration and web generation adapted for MENTAT integration
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 from typing import List, Dict, Set, Optional, Tuple, Any
@@ -15,7 +16,7 @@ from mentat.core.config import (
     CONCEPT_DIVERSITY_BIAS, CONCEPT_NOVELTY_THRESHOLD, CONCEPT_WEB_DISPLAY_LIMIT,
     CONCEPT_EXPLORATION_BATCH_SIZE
 )
-from mentat.core.llm import complete, get_task_llm_route
+from mentat.core.llm import _parse_json_text, complete, get_task_llm_route
 
 
 @dataclass
@@ -409,22 +410,17 @@ Keep names 1-3 words. Use diverse domains: tech, philosophy, culture, science, b
         # Adjust concept count for deeper levels
         concepts_to_generate = 1 if depth >= 3 else max_concepts
 
-        # Process parents in chunks
-        for i in range(0, len(parent_concepts), BATCH_SIZE):
-            chunk = parent_concepts[i:i + BATCH_SIZE]
+        # Process parent chunks concurrently to avoid serial LLM round-trips
+        chunks = [
+            parent_concepts[i:i + BATCH_SIZE]
+            for i in range(0, len(parent_concepts), BATCH_SIZE)
+        ]
+        existing_context = f"\nAvoid these already explored concepts: {', '.join(existing_concepts[:10])}" if existing_concepts else ""
+
+        def _process_chunk(chunk: List[ConceptNode]) -> Dict[str, List[Dict]]:
             parent_names_chunk = [parent.name for parent in chunk]
-
+            chunk_results: Dict[str, List[Dict]] = {}
             try:
-                # Build user context
-                user_context = ""
-                if user_knowledge_context:
-                    user_context = f"\nUser's knowledge context:\n"
-                    for j, memory in enumerate(user_knowledge_context[:3], 1):
-                        content = memory.get('content', '')[:150]
-                        user_context += f"{j}. {content}...\n"
-
-                # Build the batch prompt for the current chunk
-                existing_context = f"\nAvoid these already explored concepts: {', '.join(existing_concepts[:10])}" if existing_concepts else ""
                 batch_prompt = f"""For each parent concept, generate {concepts_to_generate} related concepts. Level {depth} exploration.
 
 Parents: {', '.join(parent_names_chunk)}
@@ -449,41 +445,23 @@ Keep names 1-3 words. Use diverse domains: tech, philosophy, culture, science, b
                     route.client,
                     route.model,
                     [{"role": "user", "content": batch_prompt}],
-                    max_tokens=800,  # Reduced tokens for simpler response
-                    temperature=0.4  # Lower temperature for more consistent JSON
+                    max_tokens=800,
+                    temperature=0.4,
                 ).strip()
+                try:
+                    batch_data = _parse_json_text(content)
+                except json.JSONDecodeError:
+                    fixed = re.sub(r",(\s*[}\]])", r"\1", content.replace("\n", " ").replace("\r", ""))
+                    batch_data = _parse_json_text(fixed)
 
-                # Enhanced JSON extraction
-                json_match = re.search(r'```json\n(.*?)```', content, re.DOTALL)
-                if not json_match:
-                    json_match = re.search(r'\{.*\}', content, re.DOTALL)
-
-                if json_match:
-                    json_str = json_match.group(1) if '```json' in json_match.group(0) else json_match.group(0)
-                    try:
-                        batch_data = json.loads(json_str)
-                    except json.JSONDecodeError as json_error:
-                        print(f"JSON parsing failed, trying to fix common issues: {json_error}")
-                        # Try to fix common JSON issues
-                        json_str_fixed = json_str.replace('\n', ' ').replace('\r', '')
-                        # Remove trailing commas
-                        json_str_fixed = re.sub(r',(\s*[}\]])', r'\1', json_str_fixed)
-                        try:
-                            batch_data = json.loads(json_str_fixed)
-                            print("JSON parsing succeeded after fixing")
-                        except json.JSONDecodeError:
-                            print("JSON still malformed after fixing attempts, falling back")
-                            raise json_error
-
-                    # Process the structured batch results
+                if isinstance(batch_data, dict):
+                    missing_parents = []
                     for parent_name in parent_names_chunk:
                         child_concepts = batch_data.get(parent_name, [])
-
                         if isinstance(child_concepts, list) and child_concepts:
                             formatted_concepts = []
                             for concept_data in child_concepts[:concepts_to_generate]:
                                 if isinstance(concept_data, dict):
-                                    # Structured format with name and domain
                                     formatted_concepts.append({
                                         'name': concept_data.get('name', 'Unknown Concept'),
                                         'description': f'Related to {parent_name}',
@@ -492,7 +470,6 @@ Keep names 1-3 words. Use diverse domains: tech, philosophy, culture, science, b
                                         'novelty_score': 0.5
                                     })
                                 elif isinstance(concept_data, str):
-                                    # Fallback for simple string format
                                     formatted_concepts.append({
                                         'name': concept_data,
                                         'description': f'Related to {parent_name}',
@@ -500,22 +477,34 @@ Keep names 1-3 words. Use diverse domains: tech, philosophy, culture, science, b
                                         'confidence': 0.8,
                                         'novelty_score': 0.5
                                     })
-                            all_results[parent_name] = formatted_concepts
+                            chunk_results[parent_name] = formatted_concepts
                         else:
-                            fallback_concepts = self._generate_child_concepts(parent_name, depth, concepts_to_generate, user_knowledge_context, existing_concepts)
-                            all_results[parent_name] = fallback_concepts
+                            missing_parents.append(parent_name)
+                    for parent_name in missing_parents:
+                        chunk_results[parent_name] = self._generate_child_concepts(
+                            parent_name, depth, concepts_to_generate, user_knowledge_context, existing_concepts
+                        )
                 else:
                     for parent_name in parent_names_chunk:
-                        fallback_concepts = self._generate_child_concepts(parent_name, depth, concepts_to_generate, user_knowledge_context, existing_concepts)
-                        all_results[parent_name] = fallback_concepts
+                        chunk_results[parent_name] = self._generate_child_concepts(
+                            parent_name, depth, concepts_to_generate, user_knowledge_context, existing_concepts
+                        )
+            except (json.JSONDecodeError, ValueError):
+                for parent_name in parent_names_chunk:
+                    chunk_results[parent_name] = self._generate_child_concepts(
+                        parent_name, depth, concepts_to_generate, user_knowledge_context, existing_concepts
+                    )
+            except Exception:
+                for parent_name in parent_names_chunk:
+                    chunk_results[parent_name] = []
+            return chunk_results
 
-            except (json.JSONDecodeError, ValueError) as e:
-                for parent_name in parent_names_chunk:
-                    fallback_concepts = self._generate_child_concepts(parent_name, depth, concepts_to_generate, user_knowledge_context, existing_concepts)
-                    all_results[parent_name] = fallback_concepts
-            except Exception as e:
-                for parent_name in parent_names_chunk:
-                    all_results[parent_name] = []
+        if len(chunks) == 1:
+            all_results.update(_process_chunk(chunks[0]))
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as executor:
+                for chunk_result in executor.map(_process_chunk, chunks):
+                    all_results.update(chunk_result)
 
         return all_results
     

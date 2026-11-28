@@ -3,6 +3,7 @@ MENTAT Command Handlers
 Contains all business logic for individual commands
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 from typing import Optional, Tuple, Dict, Any, List, Union, Callable
@@ -75,9 +76,39 @@ def handle_view_ai_reference(
         create_standard_panel, render_concept_tree_content
     )
 
-    # Generate comprehensive explanation using existing web search
+    # Run explanation and hierarchical concept tree generation in parallel
+    concept_tree = None
+    integration_manager = None
+    concept_import_error = None
+    concept_error = None
+
+    def _build_tree():
+        from mentat.concepts.concept_integration import (
+            get_concept_integration_manager,
+            build_full_hierarchical_concept_tree,
+        )
+        mgr = get_concept_integration_manager(db, openrouter_client)
+        tree = build_full_hierarchical_concept_tree(
+            reference['topic'], user_id, db, openrouter_client
+        )
+        return mgr, tree
+
     with show_thinking_spinner("🔍 Researching and analyzing...") as (progress, task):
-        explanation = global_enhanced_chat.generate_reference_explanation(reference, user_id, current_model)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            exp_future = executor.submit(
+                global_enhanced_chat.generate_reference_explanation,
+                reference,
+                user_id,
+                current_model,
+            )
+            tree_future = executor.submit(_build_tree)
+            explanation = exp_future.result()
+            try:
+                integration_manager, concept_tree = tree_future.result()
+            except ImportError as exc:
+                concept_import_error = exc
+            except Exception as exc:
+                concept_error = exc
 
     # Display the reference explanation with enhanced markdown rendering
     if should_use_markdown_rendering(explanation):
@@ -97,20 +128,13 @@ def handle_view_ai_reference(
         )
     console.print(panel)
 
-    # Add full hierarchical concept tree exploration
-    try:
-        from mentat.concepts.concept_integration import (
-            ConceptIntegrationManager,
-            build_full_hierarchical_concept_tree
-        )
-        integration_manager = ConceptIntegrationManager(db, openrouter_client)
-
-        # Build full hierarchical concept tree using config values
-        concept_tree = build_full_hierarchical_concept_tree(
-            reference['topic'], user_id, db, openrouter_client
-        )
-
-        if concept_tree and concept_tree.get('concepts'):
+    # Display hierarchical concept tree exploration
+    if concept_import_error is not None:
+        console.print(f"[dim yellow]Note: Concept system not available: {concept_import_error}[/dim yellow]")
+    elif concept_error is not None:
+        console.print(f"[dim yellow]Note: Concept web generation failed: {concept_error}[/dim yellow]")
+    elif concept_tree and concept_tree.get('concepts') and integration_manager is not None:
+        try:
             # Clear existing references when showing concept tree
             # This ensures concept numbers don't conflict with chat references
             if global_enhanced_chat:
@@ -153,10 +177,8 @@ def handle_view_ai_reference(
                             personal_context=sub_concept.get('description', '')
                         )
                         concept_counter += 1
-    except ImportError as import_error:
-        console.print(f"[dim yellow]Note: Concept system not available: {import_error}[/dim yellow]")
-    except Exception as concept_error:
-        console.print(f"[dim yellow]Note: Concept web generation failed: {concept_error}[/dim yellow]")
+        except Exception as exc:
+            console.print(f"[dim yellow]Note: Concept web generation failed: {exc}[/dim yellow]")
 
 
 def enrich_content_with_web_search(
@@ -518,7 +540,22 @@ def handle_capture(
     if web_context_metadata and web_context_metadata.get('web_context_summary'):
         web_hint = f"Context for better tagging: {web_context_metadata['web_context_summary']}"
     
-    analysis = analyze_capture_content(content, user_hint=web_hint, model=current_model, client=openrouter_client)
+    # Overlap local embedding generation with the LLM capture analysis call
+    precomputed_embedding = None
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        analysis_future = executor.submit(
+            analyze_capture_content,
+            content,
+            user_hint=web_hint,
+            model=current_model,
+            client=openrouter_client,
+        )
+        emb_future = executor.submit(get_embedding_for_content, content, client=openai_client)
+        analysis = analysis_future.result()
+        try:
+            precomputed_embedding = emb_future.result()
+        except Exception:
+            precomputed_embedding = None
 
     # Build results text for display
     results_text = f"""
@@ -596,6 +633,7 @@ def handle_capture(
         client=openrouter_client,
         embedding_client=openai_client,
         precomputed_analysis=analysis,
+        precomputed_embedding=precomputed_embedding,
     )
 
     if memory_id:
@@ -607,8 +645,8 @@ def handle_capture(
             try:
                 console.print("[cyan]🔍 Looking for connections...[/cyan]")
                 
-                # Try semantic connections first
-                q_emb = get_embedding_for_content(content, client=openai_client)
+                # Try semantic connections first (reuse embedding already computed)
+                q_emb = precomputed_embedding if precomputed_embedding is not None else get_embedding_for_content(content, client=openai_client)
                 semantic_found = False
                 
                 if q_emb:
@@ -639,15 +677,15 @@ def handle_capture(
                             console.print("[dim]💡 Use /view <number> to see full content[/dim]")
                             semantic_found = True
                 
-                # Try entity-based connections if we have entities and didn't find many semantic matches
-                if enhanced_metadata and 'entities' in enhanced_metadata:
+                # Try entity-based connections only if semantic connections were not found
+                if not semantic_found and enhanced_metadata and 'entities' in enhanced_metadata:
                     entity_connections = db.find_entity_connections(
                         enhanced_metadata['entities'],
                         user_id,
                         k=CONNECTION_DISPLAY_LIMIT,
                         exclude_id=memory_id
                     )
-                    if entity_connections and not semantic_found:
+                    if entity_connections:
                         # Store entity connection results for /view command
                         entity_memories = [mem for mem, shared_entities in entity_connections]
                         last_displayed_items.clear()
@@ -775,55 +813,73 @@ def handle_search(
         console.print("[dim green]📝 Searching personal knowledge...[/dim green]")
     
     try:
-        # 1. Run keyword/tag search for exact/tag matches
-        exact_results = db.safe_memory_search(query, user_id)
-        # Remove duplicates by content (in case semantic search finds the same)
+        # Run exact/tag, semantic, and entity search concurrently
+        def _run_semantic_search():
+            if not openai_client:
+                return []
+            embedding = get_embedding_for_content(query, client=openai_client)
+            if not embedding:
+                return []
+            return db.semantic_search(
+                user_id,
+                query,
+                k=SEARCH_RESULTS_K,
+                min_similarity=0.1,
+                get_embedding_func=lambda _q: embedding,
+            )
+
+        def _run_entity_search():
+            if not openrouter_client:
+                return []
+            query_entities = extract_structured_entities(query, model=current_model, client=openrouter_client)
+            if any(entity_list for entity_list in query_entities.values() if entity_list):
+                return db.find_entity_connections(query_entities, user_id, k=ENTITY_SEARCH_LIMIT)
+            return []
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            exact_future = executor.submit(db.safe_memory_search, query, user_id)
+            sem_future = executor.submit(_run_semantic_search)
+            ent_future = executor.submit(_run_entity_search)
+
+            exact_results = exact_future.result()
+            all_semantic = sem_future.result()
+            try:
+                entity_connections = ent_future.result()
+            except Exception as e:
+                console.print(f"[yellow]Warning: Entity search failed: {e}[/yellow]")
+                entity_connections = []
+
+        # 1. Remove duplicates by content (in case semantic search finds the same)
         seen_contents = set(item['content'] for item in exact_results)
-        # 2. Run semantic search for related matches (above threshold)
+        # 2. Split semantic matches into strong vs weak
         semantic_results = []
         weak_semantic_results = []
-        if openai_client:
-            embedding = get_embedding_for_content(query, client=openai_client)
-            if embedding:
-                all_semantic = db.semantic_search(user_id, query, k=SEARCH_RESULTS_K, min_similarity=0.1, get_embedding_func=lambda q: get_embedding_for_content(q, client=openai_client))
-                for item in all_semantic:
-                    # Parse similarity from 'why_matched' string
+        for item in all_semantic:
+            # Parse similarity from 'why_matched' string
+            sim = None
+            why = item.get('why_matched', '')
+            if 'score:' in why:
+                try:
+                    sim = float(why.split('score:')[1].split(')')[0].strip())
+                except Exception:
                     sim = None
-                    why = item.get('why_matched', '')
-                    if 'score:' in why:
-                        try:
-                            sim = float(why.split('score:')[1].split(')')[0].strip())
-                        except Exception:
-                            sim = None
-                    # Only add if not already in exact/tag results
-                    if item['content'] not in seen_contents:
-                        if sim is not None and sim >= STRONG_SEMANTIC_SIMILARITY_THRESHOLD:
-                            semantic_results.append(item)
-                        elif sim is not None:
-                            weak_semantic_results.append(item)
+            # Only add if not already in exact/tag results
+            if item['content'] not in seen_contents:
+                if sim is not None and sim >= STRONG_SEMANTIC_SIMILARITY_THRESHOLD:
+                    semantic_results.append(item)
+                elif sim is not None:
+                    weak_semantic_results.append(item)
         
         # Update seen_contents to include semantic results
         seen_contents.update(item['content'] for item in semantic_results)
         
-        # 3. Run entity-based search 
+        # 3. Filter entity-based search results
         entity_results = []
-        if openrouter_client:
-            try:
-                # Extract entities from the search query
-                query_entities = extract_structured_entities(query, model=current_model, client=openrouter_client)
-                if any(entity_list for entity_list in query_entities.values() if entity_list):
-                    entity_connections = db.find_entity_connections(query_entities, user_id, k=ENTITY_SEARCH_LIMIT)
-                    for memory, shared_entities in entity_connections:
-                        # Skip if already shown in other results
-                        if memory['content'] not in seen_contents:
-                            # Add why_matched explanation for entity matches
-                            shared_str = ", ".join(shared_entities[:3])
-                            memory['why_matched'] = f"Shared entities: {shared_str}"
-                            entity_results.append(memory)
-            except Exception as e:
-                # If entity search fails, continue without it
-                console.print(f"[yellow]Warning: Entity search failed: {e}[/yellow]")
-                entity_results = []
+        for memory, shared_entities in entity_connections:
+            if memory['content'] not in seen_contents:
+                shared_str = ", ".join(shared_entities[:3])
+                memory['why_matched'] = f"Shared entities: {shared_str}"
+                entity_results.append(memory)
         
         # 4. Prepare unified results for /view and display
         all_search_results = []
@@ -2215,12 +2271,12 @@ def handle_explore_web_command(concept_or_number: str, user_id: str, db: MemoryD
         interactive: Whether numbered interactive references persist after display
     """
     try:
-        from mentat.concepts.concept_integration import ConceptIntegrationManager
+        from mentat.concepts.concept_integration import get_concept_integration_manager
         from mentat.concepts.concept_display import render_interactive_concept_tree
 
         concept_or_number = _normalize_concept_argument(concept_or_number)
         
-        integration_manager = ConceptIntegrationManager(db, openrouter_client)
+        integration_manager = get_concept_integration_manager(db, openrouter_client)
         
         # Determine if input is a number (reference) or concept name
         concept_name = None
@@ -2418,11 +2474,11 @@ def handle_explain_command(concept_or_number: str, user_id: str, db: MemoryDatab
         last_displayed_items: List for resolving numbered concept exploration items
     """
     try:
-        from mentat.concepts.concept_integration import ConceptIntegrationManager
+        from mentat.concepts.concept_integration import get_concept_integration_manager
 
         concept_or_number = _normalize_concept_argument(concept_or_number)
         
-        integration_manager = ConceptIntegrationManager(db, openrouter_client)
+        integration_manager = get_concept_integration_manager(db, openrouter_client)
         
         # Determine if input is a number (reference) or concept name
         concept_name = None

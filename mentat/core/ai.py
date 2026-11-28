@@ -1,4 +1,6 @@
 import os
+from collections import OrderedDict
+import threading
 from openai import OpenAI
 import json
 import re
@@ -97,22 +99,30 @@ def log_llm_interaction(
 # Lazy loading for local embedding model
 local_embedding_model = None
 embedding_model_initialized = False
+_embedding_model_lock = threading.Lock()
 
 def get_local_embedding_model():
-    """Lazy load the local embedding model"""
+    """Lazy load the local embedding model (thread-safe, offline-first cache check)."""
     global local_embedding_model, embedding_model_initialized
     
-    if not embedding_model_initialized:
-        embedding_model_initialized = True
-        try:
-            from sentence_transformers import SentenceTransformer
+    if embedding_model_initialized:
+        return local_embedding_model
 
-            local_embedding_model = SentenceTransformer(EMBEDDING_MODEL)
-            print(f"✓ Loaded local embedding model: {EMBEDDING_MODEL} ({CURRENT_EMBEDDING_DIMENSIONS} dimensions)")
-        except Exception as e:
-            print(f"✗ Failed to load embedding model {EMBEDDING_MODEL}: {e}")
-            print("Please install sentence-transformers: pip install sentence-transformers")
-            local_embedding_model = None
+    with _embedding_model_lock:
+        if not embedding_model_initialized:
+            embedding_model_initialized = True
+            try:
+                from sentence_transformers import SentenceTransformer
+
+                try:
+                    local_embedding_model = SentenceTransformer(EMBEDDING_MODEL, local_files_only=True)
+                except Exception:
+                    local_embedding_model = SentenceTransformer(EMBEDDING_MODEL)
+                print(f"✓ Loaded local embedding model: {EMBEDDING_MODEL} ({CURRENT_EMBEDDING_DIMENSIONS} dimensions)")
+            except Exception as e:
+                print(f"✗ Failed to load embedding model {EMBEDDING_MODEL}: {e}")
+                print("Please install sentence-transformers: pip install sentence-transformers")
+                local_embedding_model = None
     
     return local_embedding_model
 
@@ -129,8 +139,27 @@ else:
 
 # Note: Model selection now uses get_current_model() directly to ensure real-time updates
 
-# Simple in-memory cache for embeddings with configurable size
-_embedding_cache = {}
+# Thread-safe LRU in-memory cache for embeddings and entities with configurable size
+_embedding_cache: "OrderedDict[str, Any]" = OrderedDict()
+_embedding_cache_lock = threading.Lock()
+
+
+def _cache_get(cache_key: str) -> Any:
+    with _embedding_cache_lock:
+        if cache_key in _embedding_cache:
+            _embedding_cache.move_to_end(cache_key)
+            return _embedding_cache[cache_key]
+    return None
+
+
+def _cache_set(cache_key: str, value: Any) -> None:
+    if EMBEDDING_CACHE_SIZE <= 0:
+        return
+    with _embedding_cache_lock:
+        _embedding_cache[cache_key] = value
+        _embedding_cache.move_to_end(cache_key)
+        while len(_embedding_cache) > EMBEDDING_CACHE_SIZE:
+            _embedding_cache.popitem(last=False)
 
 ENTITY_CATEGORIES = [
     "people",
@@ -323,16 +352,16 @@ def get_embedding_for_query(query):
     cache_key = hashlib.md5(f"query:{EMBEDDING_MODEL}:{query}".encode()).hexdigest()
     
     # Check cache first
-    if cache_key in _embedding_cache:
-        return _embedding_cache[cache_key]
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
     
     try:
         # Generate embedding using local model
         embedding = model.encode(query).tolist()
         
-        # Cache the result (limit cache size to prevent memory issues)
-        if len(_embedding_cache) < EMBEDDING_CACHE_SIZE:
-            _embedding_cache[cache_key] = embedding
+        # Cache the result (LRU eviction)
+        _cache_set(cache_key, embedding)
         
         return embedding
     except Exception as e:
@@ -367,16 +396,16 @@ def get_embedding_for_content(
     cache_key = hashlib.md5(f"content:{EMBEDDING_MODEL}:{content}".encode()).hexdigest()
     
     # Check cache first
-    if cache_key in _embedding_cache:
-        return _embedding_cache[cache_key]
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
     
     try:
         # Generate embedding using local model
         embedding = model.encode(content).tolist()
         
-        # Cache the result (limit cache size to prevent memory issues)
-        if len(_embedding_cache) < EMBEDDING_CACHE_SIZE:
-            _embedding_cache[cache_key] = embedding
+        # Cache the result (LRU eviction)
+        _cache_set(cache_key, embedding)
         
         return embedding
     except Exception as e:
@@ -681,6 +710,7 @@ def process_content_with_ai(
     embedding_client=None,
     markdown_extra=None,
     precomputed_analysis=None,
+    precomputed_embedding=None,
 ):
     """
     Process and save content to the database with AI analysis.
@@ -755,17 +785,18 @@ def process_content_with_ai(
             metadata=enhanced_metadata
         )
         
-        # Generate and save embedding using local model
-        embedding = get_embedding_for_content(content)
+        # Generate and save embedding using local model (reuse if precomputed)
+        embedding = precomputed_embedding if precomputed_embedding is not None else get_embedding_for_content(content)
         if embedding and memory_id:
             db.save_embedding(memory_id, embedding)
         
+        # Fetch persisted record once for optional exports
+        saved_memory = db.get_memory_by_id(memory_id, user_id) if memory_id else None
+
         # Save to markdown if enabled (optionally include extra export content)
         try:
             from .markdown_export import save_memory_to_markdown
             
-            # Get the timestamp from the saved memory
-            saved_memory = db.get_memory_by_id(memory_id, user_id)
             timestamp = saved_memory['timestamp'] if saved_memory else None
 
             export_content = save_content
@@ -785,9 +816,14 @@ def process_content_with_ai(
             print(f"Note: Markdown export failed: {e}")
 
         try:
-            from .okf_transfer import save_database_memory_to_okf
+            from .okf_transfer import save_database_memory_to_okf, save_memory_to_okf
 
-            if not save_database_memory_to_okf(db, memory_id, user_id):
+            okf_ok = (
+                save_memory_to_okf(saved_memory)
+                if saved_memory
+                else save_database_memory_to_okf(db, memory_id, user_id)
+            )
+            if not okf_ok:
                 print("Note: OKF export failed")
         except Exception as e:
             print(f"Note: OKF export failed: {e}")
@@ -939,9 +975,10 @@ def extract_structured_entities(
     # Create cache key from content hash and route so provider/model changes do not reuse stale results
     cache_key = hashlib.md5(f"entities:{route.provider}:{route.model}:{content}".encode()).hexdigest()
     
-    # Check cache first - reuse existing embedding cache for simplicity
-    if cache_key in _embedding_cache:
-        return _embedding_cache[cache_key]
+    # Check cache first - reuse LRU cache for simplicity
+    cached_entities = _cache_get(cache_key)
+    if cached_entities is not None:
+        return cached_entities
     
     model_to_use = route.model
     try:
@@ -959,9 +996,8 @@ def extract_structured_entities(
         # Validate structure and provide defaults
         entities = _normalize_entities(result)
         
-        # Cache the result (limit cache size)
-        if len(_embedding_cache) < EMBEDDING_CACHE_SIZE:
-            _embedding_cache[cache_key] = entities
+        # Cache the result (LRU eviction)
+        _cache_set(cache_key, entities)
         
         return entities
         
@@ -1065,25 +1101,34 @@ def migrate_embeddings_to_local(progress_callback=None):
         
         migrated = 0
         failed = 0
-        
-        for i, memory in enumerate(all_memories):
+        batch_size = 32
+
+        for start in range(0, total_memories, batch_size):
+            chunk = all_memories[start:start + batch_size]
+            contents = [mem['content'] for mem in chunk]
             try:
-                # Generate new embedding with local model
-                embedding = get_embedding_for_content(memory['content'])
-                
-                if embedding:
-                    db.save_embedding(memory['id'], embedding)
-                    migrated += 1
-                else:
-                    failed += 1
-                    
-                # Progress update every 10 items
-                if progress_callback and (i + 1) % 10 == 0:
-                    progress_callback(f"Processed {i + 1}/{total_memories} memories...")
-                    
-            except Exception as e:
-                failed += 1
-                print(f"Failed to migrate memory {memory['id']}: {e}")
+                encoded = model.encode(contents, batch_size=batch_size)
+                batch_rows = []
+                for mem, vec in zip(chunk, encoded):
+                    batch_rows.append((mem['id'], vec.tolist() if hasattr(vec, 'tolist') else list(vec)))
+                db.save_embeddings_batch(batch_rows)
+                migrated += len(batch_rows)
+            except Exception:
+                for memory in chunk:
+                    try:
+                        embedding = get_embedding_for_content(memory['content'])
+                        if embedding:
+                            db.save_embedding(memory['id'], embedding)
+                            migrated += 1
+                        else:
+                            failed += 1
+                    except Exception as e:
+                        failed += 1
+                        print(f"Failed to migrate memory {memory['id']}: {e}")
+
+            if progress_callback:
+                processed = min(start + len(chunk), total_memories)
+                progress_callback(f"Processed {processed}/{total_memories} memories...")
         
         result = {
             "success": True,

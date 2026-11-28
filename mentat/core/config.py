@@ -759,26 +759,47 @@ def _normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
     return normalized
 
 
+_RUNTIME_SETTINGS_CACHE: Optional[Tuple[str, int, int, Dict[str, Any]]] = None
+
+
 def _load_runtime_settings() -> Dict[str, Any]:
+    global _RUNTIME_SETTINGS_CACHE
     settings_path = Path(RUNTIME_SETTINGS_PATH)
-    if not settings_path.exists():
+    path_key = str(settings_path)
+    try:
+        stat = settings_path.stat()
+    except OSError:
+        _RUNTIME_SETTINGS_CACHE = None
         return {}
+
+    if (
+        _RUNTIME_SETTINGS_CACHE is not None
+        and _RUNTIME_SETTINGS_CACHE[0] == path_key
+        and _RUNTIME_SETTINGS_CACHE[1] == stat.st_mtime_ns
+        and _RUNTIME_SETTINGS_CACHE[2] == stat.st_size
+    ):
+        return dict(_RUNTIME_SETTINGS_CACHE[3])
+
     try:
         with settings_path.open("r", encoding="utf-8") as file:
             data = json.load(file)
-        return data if isinstance(data, dict) else {}
+        parsed = data if isinstance(data, dict) else {}
+        _RUNTIME_SETTINGS_CACHE = (path_key, stat.st_mtime_ns, stat.st_size, parsed)
+        return dict(parsed)
     except Exception as exc:
         print(f"Warning: Failed to load runtime settings from {RUNTIME_SETTINGS_PATH}: {exc}")
         return {}
 
 
 def _save_runtime_settings(settings: Dict[str, Any]) -> None:
+    global _RUNTIME_SETTINGS_CACHE
     from .private_files import ensure_private_directory, open_private_text
 
     settings_path = Path(RUNTIME_SETTINGS_PATH)
     ensure_private_directory(settings_path.parent)
     with open_private_text(settings_path) as file:
         json.dump(settings, file, indent=2)
+    _RUNTIME_SETTINGS_CACHE = None
 
 
 def model_supports_reasoning(model_id: str) -> bool:

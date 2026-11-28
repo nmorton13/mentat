@@ -631,6 +631,76 @@ def show_loading_spinner(message="Processing..."):
         return progress, task
 
 
+class LiveStreamContext:
+    """Spinner that seamlessly transitions to a transient Rich Live Markdown preview as tokens stream."""
+
+    def __init__(self, initial_message: str, title: str = "🤖 AI Assistant", border_style: str = "bright_cyan"):
+        self.initial_message = initial_message
+        self.title = title
+        self.border_style = border_style
+        self._progress: Optional[Progress] = None
+        self._task = None
+        self._live: Optional[Live] = None
+        self._chunks: List[str] = []
+        self._last_render = 0.0
+
+    def __enter__(self) -> "LiveStreamContext":
+        self._progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+            transient=True,
+        )
+        self._progress.start()
+        self._task = self._progress.add_task(self.initial_message, total=None)
+        return self
+
+    def update_status(self, message: str) -> None:
+        if self._progress is not None and self._live is None and self._task is not None:
+            self._progress.update(self._task, description=message)
+
+    def on_delta(self, chunk: str) -> None:
+        if not chunk or not console.is_terminal:
+            return
+        self._chunks.append(chunk)
+        now = time.perf_counter()
+        if self._live is None:
+            if self._progress is not None:
+                self._progress.stop()
+                self._progress = None
+            self._live = Live(
+                self._build_panel(),
+                console=console,
+                refresh_per_second=12,
+                transient=True,
+            )
+            self._live.start()
+            self._last_render = now
+        elif now - self._last_render >= 0.06:
+            self._live.update(self._build_panel())
+            self._last_render = now
+
+    def _build_panel(self) -> Panel:
+        text = "".join(self._chunks)
+        return Panel(
+            RichMarkdown(text, code_theme="monokai"),
+            title=self.title,
+            subtitle="streaming…",
+            border_style=self.border_style,
+            box=box.ROUNDED,
+            padding=(1, 2),
+            title_align="left",
+        )
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
+        if self._progress is not None:
+            self._progress.stop()
+            self._progress = None
+
+
 def show_contextual_commands(last_displayed_items=None, has_ai_response=False, has_concept_references=False):
     """Show available contextual commands based on current state"""
     commands = []

@@ -7,6 +7,7 @@ Provides intelligent, context-aware conversations that combine:
 - Transparent source attribution
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import time
@@ -17,7 +18,7 @@ import os
 
 from mentat.core.database import MemoryDatabase
 from mentat.core.ai import extract_structured_entities, get_embedding_for_content, log_llm_interaction
-from mentat.core.llm import complete, complete_online
+from mentat.core.llm import complete, complete_online, complete_stream
 from mentat.core.config import (
     CHAT_SEARCH_K, CHAT_PREVIEW_LENGTH, PROJECT_ANALYSIS_K,
     MAX_TOTAL_REFERENCES,
@@ -42,6 +43,19 @@ def _debug_timing(message: str) -> None:
         console.print(f"[dim][DEBUG] {message}[/dim]")
     except Exception:
         pass
+
+
+_CACHED_OPENAI_CLIENT: Optional[Tuple[str, Any]] = None
+
+
+def _get_shared_openai_client() -> Optional[Any]:
+    global _CACHED_OPENAI_CLIENT
+    api_key = os.getenv('OPENAI_API_KEY')
+    if not api_key:
+        return None
+    if _CACHED_OPENAI_CLIENT is None or _CACHED_OPENAI_CLIENT[0] != api_key:
+        _CACHED_OPENAI_CLIENT = (api_key, OpenAI(api_key=api_key, timeout=LLM_REQUEST_TIMEOUT))
+    return _CACHED_OPENAI_CLIENT[1]
 
 
 class EnhancedChatSystem:
@@ -73,10 +87,8 @@ class EnhancedChatSystem:
         self.db = db
         self.client = openrouter_client
         
-        # Initialize OpenAI client for embeddings
-        self.openai_client = None
-        if os.getenv('OPENAI_API_KEY'):
-            self.openai_client = OpenAI(api_key=os.getenv('OPENAI_API_KEY'), timeout=LLM_REQUEST_TIMEOUT)
+        # Reuse shared OpenAI client for embeddings
+        self.openai_client = _get_shared_openai_client()
         
         # Session-based reference storage for dynamic chat
         self.session_references = {}
@@ -139,8 +151,8 @@ class EnhancedChatSystem:
         # Calculate internal search limit (fetch more candidates for better ranking)
         internal_k = int(k * internal_multiplier)
 
-        # Strategy 1: Semantic search (conceptual similarity)
-        if self.openai_client:
+        def _run_semantic() -> List[Dict]:
+            semantic_items: List[Dict] = []
             try:
                 t0 = time.perf_counter()
                 query_embedding = get_embedding_for_content(query, client=self.openai_client)
@@ -150,7 +162,6 @@ class EnhancedChatSystem:
                     mem_ids = self.db.brute_sem_search(query_embedding, internal_k, min_similarity=CHAT_MIN_SIMILARITY)
                     _debug_timing(f"hybrid.brute_sem_search: {(time.perf_counter() - t0):.2f}s results={len(mem_ids)}")
                     if mem_ids:
-                        # Convert to enhanced chat format with similarity scores
                         t0 = time.perf_counter()
                         similarity_by_id = dict(mem_ids)
                         with self.db.db_pool.get_connection() as conn:
@@ -180,44 +191,59 @@ class EnhancedChatSystem:
                                 }
                                 if self._is_ai_derived_memory(result):
                                     continue
-                                results_by_key[_result_key(result)] = result
+                                semantic_items.append(result)
                         _debug_timing(f"hybrid.semantic_fetch: {(time.perf_counter() - t0):.2f}s")
             except Exception as e:
                 _debug_timing(f"hybrid.semantic_error: {type(e).__name__}: {e}")
-                pass  # Continue to keyword search even if semantic fails
+            return semantic_items
 
-        # Strategy 2: Keyword search (exact/partial phrase matching)
-        try:
-            t0 = time.perf_counter()
-            keyword_results = self.db.safe_memory_search(query, user_id)
-            _debug_timing(f"hybrid.keyword_search: {(time.perf_counter() - t0):.2f}s results={len(keyword_results)}")
-            t0 = time.perf_counter()
-            for result in keyword_results[:15]:  # Allow more keyword candidates
-                result_key = _result_key(result)
-                existing = results_by_key.get(result_key)
-                if existing:
-                    # Boost semantic matches when the same memory also matches keywords.
-                    current_score = existing.get('_search_score', 0.0)
-                    if KEYWORD_MATCH_BASELINE_SCORE > current_score:
-                        existing['_search_score'] = KEYWORD_MATCH_BASELINE_SCORE
-                    if "Keyword match" not in existing.get('why_matched', ''):
-                        existing['why_matched'] = f"{existing['why_matched']} + Keyword match"
-                    continue
+        def _run_keyword() -> List[Dict]:
+            try:
+                t0 = time.perf_counter()
+                kw_results = self.db.safe_memory_search(query, user_id)
+                _debug_timing(f"hybrid.keyword_search: {(time.perf_counter() - t0):.2f}s results={len(kw_results)}")
+                return kw_results
+            except Exception as e:
+                _debug_timing(f"hybrid.keyword_error: {type(e).__name__}: {e}")
+                return []
 
-                complete_result = dict(result)
-                complete_result.setdefault('user_id', user_id)
-                complete_result.setdefault('tags', [])
-                complete_result.setdefault('metadata', None)
-                complete_result.setdefault('timestamp', None)
-                complete_result.setdefault('why_matched', 'Keyword match')
-                complete_result['_search_score'] = KEYWORD_MATCH_BASELINE_SCORE
-                if self._is_ai_derived_memory(complete_result):
-                    continue
-                results_by_key[result_key] = complete_result
-            _debug_timing(f"hybrid.keyword_merge: {(time.perf_counter() - t0):.2f}s")
-        except Exception as e:
-            _debug_timing(f"hybrid.keyword_error: {type(e).__name__}: {e}")
-            pass  # If keyword search fails, at least we have semantic results
+        # Run semantic and keyword search concurrently when semantic is enabled
+        if self.openai_client:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                sem_future = executor.submit(_run_semantic)
+                kw_future = executor.submit(_run_keyword)
+                semantic_items = sem_future.result()
+                keyword_results = kw_future.result()
+            for result in semantic_items:
+                results_by_key[_result_key(result)] = result
+        else:
+            keyword_results = _run_keyword()
+
+        # Merge keyword results
+        t0 = time.perf_counter()
+        for result in keyword_results[:15]:  # Allow more keyword candidates
+            result_key = _result_key(result)
+            existing = results_by_key.get(result_key)
+            if existing:
+                # Boost semantic matches when the same memory also matches keywords.
+                current_score = existing.get('_search_score', 0.0)
+                if KEYWORD_MATCH_BASELINE_SCORE > current_score:
+                    existing['_search_score'] = KEYWORD_MATCH_BASELINE_SCORE
+                if "Keyword match" not in existing.get('why_matched', ''):
+                    existing['why_matched'] = f"{existing['why_matched']} + Keyword match"
+                continue
+
+            complete_result = dict(result)
+            complete_result.setdefault('user_id', user_id)
+            complete_result.setdefault('tags', [])
+            complete_result.setdefault('metadata', None)
+            complete_result.setdefault('timestamp', None)
+            complete_result.setdefault('why_matched', 'Keyword match')
+            complete_result['_search_score'] = KEYWORD_MATCH_BASELINE_SCORE
+            if self._is_ai_derived_memory(complete_result):
+                continue
+            results_by_key[result_key] = complete_result
+        _debug_timing(f"hybrid.keyword_merge: {(time.perf_counter() - t0):.2f}s")
 
         # Rank all results by search score (highest first)
         all_results = sorted(
@@ -291,6 +317,7 @@ class EnhancedChatSystem:
         current_model: str,
         update_global_state=None,
         status_callback=None,
+        stream_callback=None,
     ) -> Dict[str, Any]:
         """
         Generate an enhanced chat response that combines multiple intelligence sources
@@ -349,7 +376,13 @@ class EnhancedChatSystem:
         _set_status("💭 Writing the reply...")
         t0 = time.perf_counter()
         response = self._generate_enhanced_response(
-            query, context_data, user_patterns, current_model, intent, user_id=user_id
+            query,
+            context_data,
+            user_patterns,
+            current_model,
+            intent,
+            user_id=user_id,
+            stream_callback=stream_callback,
         )
         _debug_timing(f"LLM response: {(time.perf_counter() - t0):.2f}s")
         
@@ -389,6 +422,16 @@ class EnhancedChatSystem:
         """
         memory_count = self.db.get_database_stats(user_id)["total_memories"]
         retrieval_limits = resolve_chat_retrieval_limits(memory_count)
+
+        # If the query itself clearly benefits from entity extraction, kick it off
+        # in parallel with temporal intent + primary retrieval to hide LLM latency.
+        entity_executor: Optional[ThreadPoolExecutor] = None
+        entity_future = None
+        if self.client and self._query_likely_benefits_from_entities(query):
+            entity_executor = ThreadPoolExecutor(max_workers=1)
+            entity_future = entity_executor.submit(
+                extract_structured_entities, query, client=self.client
+            )
 
         # 1. Semantic search (existing approach)
         temporal_context = None
@@ -462,16 +505,28 @@ class EnhancedChatSystem:
             f"should_extract={should_extract_entities} results={len(semantic_memories)} "
             f"temporal={bool(temporal_context)}"
         )
-        if should_extract_entities:
-            try:
-                t0 = time.perf_counter()
-                entities = extract_structured_entities(query, client=self.client)
-                _debug_timing(f"context.entity_extraction: {(time.perf_counter() - t0):.2f}s")
-                if entities:
-                    query_entities = entities
-            except Exception as e:
-                _debug_timing(f"context.entity_extraction_error: {type(e).__name__}: {e}")
-                pass
+        try:
+            if entity_future is not None:
+                try:
+                    t0 = time.perf_counter()
+                    entities = entity_future.result()
+                    _debug_timing(f"context.entity_extraction_parallel_wait: {(time.perf_counter() - t0):.2f}s")
+                    if entities:
+                        query_entities = entities
+                except Exception as e:
+                    _debug_timing(f"context.entity_extraction_error: {type(e).__name__}: {e}")
+            elif should_extract_entities:
+                try:
+                    t0 = time.perf_counter()
+                    entities = extract_structured_entities(query, client=self.client)
+                    _debug_timing(f"context.entity_extraction: {(time.perf_counter() - t0):.2f}s")
+                    if entities:
+                        query_entities = entities
+                except Exception as e:
+                    _debug_timing(f"context.entity_extraction_error: {type(e).__name__}: {e}")
+        finally:
+            if entity_executor is not None:
+                entity_executor.shutdown(wait=False)
         
         # 2. Entity-based connections if we found entities
         entity_memories = []
@@ -606,6 +661,7 @@ class EnhancedChatSystem:
         model: str,
         intent: str = 'standard',
         user_id: Optional[str] = None,
+        stream_callback=None,
     ) -> str:
         """
         Generate enhanced response using comprehensive context and AI knowledge synthesis
@@ -630,6 +686,14 @@ class EnhancedChatSystem:
                 result = complete_online(self.client, model, messages)
                 response_content = result.text
                 logged_model = result.model
+            elif stream_callback is not None:
+                response_content = complete_stream(
+                    self.client,
+                    model,
+                    messages,
+                    on_delta=stream_callback,
+                )
+                logged_model = model
             else:
                 response_content = complete(self.client, model, messages)
                 logged_model = model

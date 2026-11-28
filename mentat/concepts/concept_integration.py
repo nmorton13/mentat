@@ -561,6 +561,21 @@ Keep the explanation informative but accessible (2-3 paragraphs for each section
 
 # Utility functions for integration with existing MENTAT commands
 
+_CONCEPT_MANAGERS: Dict[Tuple[int, int], ConceptIntegrationManager] = {}
+
+
+def get_concept_integration_manager(db: MemoryDatabase, openrouter_client: Any) -> ConceptIntegrationManager:
+    """Return a cached ConceptIntegrationManager so concept webs stay cached across commands."""
+    key = (id(db), id(openrouter_client))
+    manager = _CONCEPT_MANAGERS.get(key)
+    if manager is None or manager.db is not db or manager.client is not openrouter_client:
+        if len(_CONCEPT_MANAGERS) >= 4:
+            _CONCEPT_MANAGERS.pop(next(iter(_CONCEPT_MANAGERS)))
+        manager = ConceptIntegrationManager(db, openrouter_client)
+        _CONCEPT_MANAGERS[key] = manager
+    return manager
+
+
 def enhance_view_with_concepts(reference_data: Dict, user_id: str, db: MemoryDatabase, 
                              openrouter_client: Any) -> Dict:
     """
@@ -575,7 +590,7 @@ def enhance_view_with_concepts(reference_data: Dict, user_id: str, db: MemoryDat
     Returns:
         Enhanced reference with concept web data
     """
-    integration_manager = ConceptIntegrationManager(db, openrouter_client)
+    integration_manager = get_concept_integration_manager(db, openrouter_client)
     
     # Get user context for the reference topic
     topic = reference_data.get('topic', '')
@@ -598,7 +613,7 @@ def create_concept_mini_web_display(concept: str, user_id: str, db: MemoryDataba
     Returns:
         Formatted string for Rich display
     """
-    integration_manager = ConceptIntegrationManager(db, openrouter_client)
+    integration_manager = get_concept_integration_manager(db, openrouter_client)
     
     # Get user's knowledge context
     user_memories = db.comprehensive_search(user_id, concept)[:3]
@@ -631,7 +646,7 @@ def build_full_hierarchical_concept_tree(concept: str, user_id: str, db: MemoryD
     """
     from mentat.core.config import CONCEPT_EXPLORATION_DEFAULT_DEPTH, CONCEPT_EXPLORATION_MAX_CONCEPTS
     
-    integration_manager = ConceptIntegrationManager(db, openrouter_client)
+    integration_manager = get_concept_integration_manager(db, openrouter_client)
     
     # Get user's knowledge context
     user_memories = db.comprehensive_search(user_id, concept)[:3]
@@ -732,7 +747,7 @@ def build_deep_hierarchical_concept_tree(concept: str, user_id: str, db: MemoryD
     """
     from mentat.core.config import CONCEPT_EXPLORATION_DEFAULT_DEPTH, CONCEPT_EXPLORATION_MAX_CONCEPTS
     
-    integration_manager = ConceptIntegrationManager(db, openrouter_client)
+    integration_manager = get_concept_integration_manager(db, openrouter_client)
     
     # Get user's knowledge context
     user_memories = db.comprehensive_search(user_id, concept)[:5]  # More context for deeper exploration

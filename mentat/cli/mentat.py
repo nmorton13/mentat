@@ -15,7 +15,7 @@ from datetime import datetime
 import sys
 import os
 
-from mentat.core.database import MemoryDatabase
+from mentat.core.database import MemoryDatabase, db as _shared_db
 from mentat.core.journal_transfer import export_journal, import_journal
 from mentat.core.okf_transfer import export_okf, import_okf
 from mentat.core.ai import (
@@ -60,7 +60,7 @@ from mentat.cli.display import (
     create_standard_panel, print_banner, print_colored,
     print_ai_reply, print_tool_reply, print_enhanced_chat_reply,
     display_llm_routes_table, display_models_table, display_search_results,
-    show_loading_spinner, show_thinking_spinner
+    show_loading_spinner, show_thinking_spinner, LiveStreamContext
 )
 # Import shared utilities
 from mentat.core.llm import OllamaChatClient
@@ -79,8 +79,8 @@ from rich.prompt import Prompt
 import time
 import re
 
-# Initialize database and clients
-db = MemoryDatabase()  # Uses centralized DATABASE_PATH from config
+# Reuse shared database instance (avoids duplicate init_database() at import time)
+db = _shared_db
 openai_api_key = OPENAI_API_KEY
 openrouter_api_key = get_chat_api_key()
 
@@ -771,10 +771,21 @@ def interactive_mode(user_id):
     console.print(welcome_panel)
     console.print()
 
-    from prompt_toolkit import prompt
+    # Pre-warm local embedding model in background while user reads banner / types
+    if openai_client:
+        import threading
+        from mentat.core.ai import get_local_embedding_model
+        threading.Thread(target=get_local_embedding_model, daemon=True).start()
+
+    from prompt_toolkit import PromptSession
     from prompt_toolkit.formatted_text import HTML
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.cursor_shapes import CursorShape
+
+    prompt_session = PromptSession(
+        history=FileHistory('.mentat_history'),
+        cursor=CursorShape.BLINKING_BLOCK,
+    )
 
     while True:
         try:
@@ -782,11 +793,7 @@ def interactive_mode(user_id):
             model_short = current_model.split('/')[-1] if '/' in current_model else current_model
             # Enhanced prompt with Rich-style formatting and command history
             prompt_text = HTML(f'<ansicyan><b>mentat</b></ansicyan> <ansibrightblack>({user_id})</ansibrightblack> <ansibrightblack>[</ansibrightblack><ansiyellow>{model_short}</ansiyellow><ansibrightblack>]</ansibrightblack> ')
-            user_input = prompt(
-                prompt_text, 
-                history=FileHistory('.mentat_history'),
-                cursor=CursorShape.BLINKING_BLOCK
-            )
+            user_input = prompt_session.prompt(prompt_text)
             
             if not user_input:
                 continue
@@ -1125,15 +1132,18 @@ def interactive_mode(user_id):
                     enhanced_chat = EnhancedChatSystem(db, openrouter_client)
                     global_enhanced_chat = enhanced_chat  # Make available for /view references
                     
-                    # Show progress through the actual enhanced-chat stages.
-                    with show_thinking_spinner(CHAT_SPINNER_TEXT) as (progress, task):
-                        # Get enhanced response
+                    # Show progress through the actual enhanced-chat stages, streaming tokens live.
+                    with LiveStreamContext(
+                        CHAT_SPINNER_TEXT,
+                        title=f"🤖 AI Assistant ({current_model})",
+                    ) as stream_ctx:
                         result = enhanced_chat.enhanced_chat_response(
                             arg,
                             user_id,
                             current_model,
                             update_ai_response_state,
-                            status_callback=make_spinner_status_callback(progress, task),
+                            status_callback=stream_ctx.update_status,
+                            stream_callback=stream_ctx.on_delta,
                         )
                     
                     # Display enhanced chat response in unified beautiful format
@@ -1153,15 +1163,18 @@ def interactive_mode(user_id):
                     enhanced_chat = EnhancedChatSystem(db, openrouter_client)
                     global_enhanced_chat = enhanced_chat  # Make available for /view references
                     
-                    # Show progress through the actual enhanced-chat stages.
-                    with show_thinking_spinner(CHAT_SPINNER_TEXT) as (progress, task):
-                        # Get enhanced response
+                    # Show progress through the actual enhanced-chat stages, streaming tokens live.
+                    with LiveStreamContext(
+                        CHAT_SPINNER_TEXT,
+                        title=f"🤖 AI Assistant ({current_model})",
+                    ) as stream_ctx:
                         result = enhanced_chat.enhanced_chat_response(
                             user_input,
                             user_id,
                             current_model,
                             update_ai_response_state,
-                            status_callback=make_spinner_status_callback(progress, task),
+                            status_callback=stream_ctx.update_status,
+                            stream_callback=stream_ctx.on_delta,
                         )
                     
                     # Display enhanced chat response in unified beautiful format
@@ -1361,14 +1374,28 @@ The /capture command intelligently analyzes and categorizes your content!
                 )
                 return
 
-            with show_thinking_spinner(CHAT_SPINNER_TEXT) as (progress, task):
-                result = enhanced_chat.enhanced_chat_response(
-                    content_arg,
-                    args.user,
-                    current_model,
-                    update_ai_response_state,
-                    status_callback=make_spinner_status_callback(progress, task),
-                )
+            if not console.is_terminal:
+                with show_thinking_spinner(CHAT_SPINNER_TEXT) as (progress, task):
+                    result = enhanced_chat.enhanced_chat_response(
+                        content_arg,
+                        args.user,
+                        current_model,
+                        update_ai_response_state,
+                        status_callback=make_spinner_status_callback(progress, task),
+                    )
+            else:
+                with LiveStreamContext(
+                    CHAT_SPINNER_TEXT,
+                    title=f"🤖 AI Assistant ({current_model})",
+                ) as stream_ctx:
+                    result = enhanced_chat.enhanced_chat_response(
+                        content_arg,
+                        args.user,
+                        current_model,
+                        update_ai_response_state,
+                        status_callback=stream_ctx.update_status,
+                        stream_callback=stream_ctx.on_delta,
+                    )
             print_enhanced_chat_reply(result, current_model, global_enhanced_chat, last_displayed_items)
             
         elif args.command == 'search':

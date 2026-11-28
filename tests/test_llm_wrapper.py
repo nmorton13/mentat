@@ -317,3 +317,41 @@ def test_complete_online_strips_configured_legacy_online_suffix(monkeypatch):
 
     assert result.model == "openai/gpt-chat-latest"
     assert online_client.completions.calls[0]["model"] == "openai/gpt-chat-latest"
+
+
+def test_complete_stream_collects_deltas():
+    class StreamingCompletions:
+        def create(self, **kwargs):
+            assert kwargs.get("stream") is True
+            for piece in ("Hello", ", ", "world!"):
+                yield types.SimpleNamespace(
+                    choices=[types.SimpleNamespace(delta=types.SimpleNamespace(content=piece))]
+                )
+
+    client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=StreamingCompletions()))
+    seen = []
+
+    text = llm.complete_stream(
+        client,
+        "test-model",
+        [{"role": "user", "content": "hi"}],
+        on_delta=seen.append,
+    )
+
+    assert text == "Hello, world!"
+    assert seen == ["Hello", ", ", "world!"]
+
+
+def test_complete_stream_falls_back_for_non_streaming_client():
+    client = CountingClient("fallback reply")
+    seen = []
+
+    text = llm.complete_stream(
+        client,
+        "test-model",
+        [{"role": "user", "content": "hi"}],
+        on_delta=seen.append,
+    )
+
+    assert text == "fallback reply"
+    assert seen == ["fallback reply"]
