@@ -2,6 +2,46 @@
 
 All notable changes to Mentat are documented here.
 
+## 0.9.3 - 2026-11-28
+
+### Performance
+
+- Replaced `pandas` and `scipy.spatial.distance.cdist` in semantic search with
+  a thread-safe, cached, unit-normalized `float32` NumPy matrix (`M_norm @ q_norm`
+  with `argpartition`), plus compact `float32` BLOB embedding storage that
+  remains backwards-compatible with existing JSON embeddings.
+- Enabled SQLite WAL mode, tuning PRAGMAs, conditional commits, composite and
+  embedding indexes, single-query database stats, SQL pre-filters for todo
+  lookups, and index-friendly ISO timestamp range queries in
+  `search_by_timeframe()`.
+- Added a lexical temporal cue pre-filter so non-temporal `/chat` queries skip
+  the blocking LLM temporal fallback while complex temporal queries continue to
+  use it.
+- Parallelized semantic + FTS5 search and entity extraction in `/chat` and
+  `/search`, overlapped local embedding generation with capture analysis in
+  `/capture`, and skipped redundant entity scans when semantic connections are
+  already found.
+- Parallelized `ConceptExplorer` parent batches and `/view` reference
+  explanation + concept-tree generation, and persisted
+  `ConceptIntegrationManager` caches across commands.
+- Batched local embedding generation and SQLite inserts for embedding
+  migrations/backfills, enabled PyYAML C loader/dumper with single-pass OKF
+  import validation, cached `runtime_settings.json` by `mtime`, reused a
+  persistent `requests.Session` for Ollama, shared DB/OpenAI clients, persisted
+  REPL `PromptSession` history, and added background embedding-model
+  pre-warming in interactive mode.
+
+### Added
+
+- Added live token streaming (`complete_stream()`) for OpenAI-compatible and
+  native Ollama chat replies with a transient Rich `Live` Markdown preview and
+  automatic non-streaming fallback.
+
+### Security & Dependencies
+
+- Updated `certifi`, `pillow`, transitive dependencies in `uv.lock`, and GitHub
+  Actions / Dependabot configuration.
+
 ## 0.9.2 - 2026-08-17
 
 ### Changed
