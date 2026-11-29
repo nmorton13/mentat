@@ -293,15 +293,40 @@ Guidelines:
 - Avoid common words like "data", "system", "process" unless part of specific term"""
 
 
-def get_capture_analysis_prompt(user_hint: str | None = None) -> str:
-    """Return the capture analysis prompt, preserving the existing hint behavior."""
+_CAPTURE_ANALYSIS_MENTAT_CAPTURE_PROMPT = (
+    "You are Mentat's capture analyzer. Return strict JSON with keys: "
+    "type, urls, enhanced_content, summary, themes, actionable_items, entities, confidence.\n"
+    "- type: one of idea|ask|dump|link|task|reflection|research|insight|note|goal|observation|opinion|status|exploration (dump only as last resort).\n"
+    "- enhanced_content: fix obvious typos/grammar only; preserve the user's exact voice.\n"
+    "- themes: 3-7 lowercase topic tags.\n"
+    "- actionable_items: default []. Return at most 1 durable item {action, kind, context, evidence, project} "
+    "where kind is learning|inquiry|practice|experiment|decision and evidence is an exact contiguous quote "
+    "from the user's input showing clear commitment (never tentative language like maybe/might/could or routine dev tasks).\n"
+    "- entities: {people, organizations, technologies, projects, concepts, locations, dates}."
+)
+
+
+def get_capture_analysis_prompt(user_hint: str | None = None, prompt_mode: str = "full") -> str:
+    """Return the capture analysis prompt, preserving the existing hint behavior.
+
+    prompt_mode:
+        - "full" (default): full instruction prompt for general cloud or local models.
+        - "mentat-capture": compact prompt for the fine-tuned Mentat capture model.
+    """
+    normalized_mode = (prompt_mode or "full").strip().lower()
+    template = (
+        _CAPTURE_ANALYSIS_MENTAT_CAPTURE_PROMPT
+        if normalized_mode == "mentat-capture"
+        else _CAPTURE_ANALYSIS_PROMPT_TEMPLATE
+    )
+
     hint_text = ""
     if user_hint:
         hint_text = f"The user has specified this is a '{user_hint}'. Please use this as a strong hint in your analysis, but you may override it if the content clearly indicates otherwise.\n"
 
     if hint_text:
-        return hint_text + _CAPTURE_ANALYSIS_PROMPT_TEMPLATE
-    return _CAPTURE_ANALYSIS_PROMPT_TEMPLATE
+        return hint_text + template
+    return template
 
 
 def get_temporal_intent_prompt(current_datetime: datetime | None = None) -> str:

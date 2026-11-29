@@ -54,7 +54,7 @@ for a review-first workflow.
 - Voice sessions through the CLI `/voice` command
 - Journal Markdown v1 export/import for human-readable, Obsidian-friendly archives
 - Open Knowledge Format (OKF) v0.2 export/import for portable knowledge bundles
-- Named OpenRouter, Venice AI, local OpenAI-compatible, and native Ollama routes
+- Named OpenRouter, Venice AI, local OpenAI-compatible, and native Ollama routes, plus an optional dedicated local capture model ([`techieTransform23/mentat-capture-gemma4-e4b-4bit`](https://huggingface.co/techieTransform23/mentat-capture-gemma4-e4b-4bit)) via `CAPTURE_ANALYSIS_PROMPT_MODE=mentat-capture`
 
 ## Install
 
@@ -170,6 +170,8 @@ retrieved memories as context. Reflection requests include a bounded,
 cross-timeline selection of personal memories—up to 100 for large corpora—so
 use Ollama or another local endpoint when that material should remain on your
 machine. Inspect effective routing with `mentat config show` or `/model`.
+
+On Apple Silicon, you can also run Mentat's dedicated local capture model—[`techieTransform23/mentat-capture-gemma4-e4b-4bit`](https://huggingface.co/techieTransform23/mentat-capture-gemma4-e4b-4bit), a 4-bit MLX Gemma 4 E4B fine-tune trained on 100% synthetic Mentat captures—for fast, consistent, offline `/capture` analysis with `CAPTURE_ANALYSIS_PROMPT_MODE=mentat-capture` while keeping any chat model you like. See the [Configuration Guide](docs/configuration.md#dedicated-local-capture-model-capture_analysis_prompt_mode) for setup.
 
 ## Data
 

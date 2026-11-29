@@ -681,6 +681,7 @@ CONCEPT_CONNECTION_MODEL = os.getenv("CONCEPT_CONNECTION_MODEL", "").strip() or 
 # Additional structured task routing. Defaults to HELPERS_* then chat provider/current model unless overridden.
 CAPTURE_ANALYSIS_PROVIDER = os.getenv("CAPTURE_ANALYSIS_PROVIDER", "").strip().lower() or HELPERS_PROVIDER or "chat"
 CAPTURE_ANALYSIS_MODEL = os.getenv("CAPTURE_ANALYSIS_MODEL", "").strip() or HELPERS_MODEL
+CAPTURE_ANALYSIS_PROMPT_MODE = os.getenv("CAPTURE_ANALYSIS_PROMPT_MODE", "full").strip().lower() or "full"
 TODO_EXTRACTION_PROVIDER = os.getenv("TODO_EXTRACTION_PROVIDER", "").strip().lower() or HELPERS_PROVIDER or "chat"
 TODO_EXTRACTION_MODEL = os.getenv("TODO_EXTRACTION_MODEL", "").strip() or HELPERS_MODEL
 TEMPORAL_INTENT_PROVIDER = os.getenv("TEMPORAL_INTENT_PROVIDER", "").strip().lower() or HELPERS_PROVIDER or "chat"

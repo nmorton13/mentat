@@ -208,11 +208,47 @@ HELPERS_PROVIDER=openrouter
 HELPERS_MODEL=google/gemini-3.1-flash-lite
 CAPTURE_ANALYSIS_PROVIDER=
 CAPTURE_ANALYSIS_MODEL=
+CAPTURE_ANALYSIS_PROMPT_MODE=full
 TODO_EXTRACTION_PROVIDER=
 TODO_EXTRACTION_MODEL=
 TEMPORAL_INTENT_PROVIDER=
 TEMPORAL_INTENT_MODEL=
 ```
+
+### Dedicated Local Capture Model (`CAPTURE_ANALYSIS_PROMPT_MODE`)
+
+By default, `CAPTURE_ANALYSIS_PROMPT_MODE=full` sends Mentat's full instruction prompt (~2,400 tokens) so any general cloud or local model can classify captures, extract entities, and apply selective actionable-item rules.
+
+For faster, more consistent local `/capture` analysis—independent of whichever chat model you currently have selected—Mentat also has a dedicated fine-tuned local capture model on Hugging Face: **[`techieTransform23/mentat-capture-gemma4-e4b-4bit`](https://huggingface.co/techieTransform23/mentat-capture-gemma4-e4b-4bit)** (a 4-bit MLX QLoRA fine-tune of Gemma 4 E4B trained on 100% synthetic Mentat captures, with zero personal data).
+
+When routing capture analysis to this model (or your own fine-tuned capture model), set `CAPTURE_ANALYSIS_PROMPT_MODE=mentat-capture` to send the compact ~130-token prompt instead:
+
+```env
+CAPTURE_ANALYSIS_PROVIDER=custom
+CAPTURE_ANALYSIS_BASE_URL=http://localhost:8089/v1
+CAPTURE_ANALYSIS_API_KEY=local
+CAPTURE_ANALYSIS_MODEL=mentat-capture
+CAPTURE_ANALYSIS_PROMPT_MODE=mentat-capture
+```
+
+On Apple Silicon, serve the model locally with `rapid-mlx` (recommended for lazy loading, idle unloading, and prefix caching):
+
+```bash
+rapid-mlx serve techieTransform23/mentat-capture-gemma4-e4b-4bit \
+  --served-model-name mentat-capture \
+  --port 8089 \
+  --enable-prefix-cache \
+  --lazy-load \
+  --idle-unload-seconds 300
+```
+
+Or with `mlx_lm.server`:
+
+```bash
+python -m mlx_lm server --model techieTransform23/mentat-capture-gemma4-e4b-4bit --port 8089
+```
+
+Leave `CAPTURE_ANALYSIS_PROMPT_MODE=full` whenever you point capture analysis at a general-purpose cloud or local model. You can switch back and forth at any time in `.env`.
 
 > **Legacy setting:** `FAST_ENTITY_MODEL` is superseded.
 >

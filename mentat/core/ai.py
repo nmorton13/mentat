@@ -10,6 +10,7 @@ from typing import Optional, List, Dict, Any, Tuple, Union
 from pathlib import Path
 
 # Import centralized configuration
+from . import config as _config
 from .config import (
     get_current_model, OPENAI_API_KEY, OPENROUTER_API_KEY,
     OPENAI_BASE_URL, OPENROUTER_BASE_URL, EMBEDDING_MODEL,
@@ -566,7 +567,10 @@ def analyze_capture_content(
         }
     model_to_use = route.model
     try:
-        system_prompt = get_capture_analysis_prompt(user_hint)
+        system_prompt = get_capture_analysis_prompt(
+            user_hint,
+            prompt_mode=_config.CAPTURE_ANALYSIS_PROMPT_MODE,
+        )
 
         messages = [
             {"role": "system", "content": system_prompt},
