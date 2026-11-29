@@ -197,3 +197,81 @@ def test_explain_concept_uses_llm_wrapper(monkeypatch):
     assert calls[0]["model"] == "test-model"
     assert calls[0]["kwargs"] == {"max_tokens": 600, "temperature": 0.3}
     assert "LLM wrapper" in calls[0]["messages"][0]["content"]
+
+
+def test_explore_concept_uses_single_shot_tree(monkeypatch):
+    calls = []
+
+    def fake_complete_json(client, model, messages, **kwargs):
+        calls.append({"model": model, "messages": messages, "kwargs": kwargs})
+        return {
+            "children": [
+                {
+                    "name": "Local Models",
+                    "domain": "tech",
+                    "children": [
+                        {"name": "LoRA Fine-Tuning", "domain": "tech", "children": []},
+                        {"name": "KV Prefix Caching", "domain": "science", "children": []},
+                    ],
+                },
+                {
+                    "name": "Knowledge Privacy",
+                    "domain": "philosophy",
+                    "children": [
+                        {"name": "Data Sovereignty", "domain": "culture", "children": []},
+                    ],
+                },
+            ]
+        }
+
+    def fail_batch(*args, **kwargs):
+        raise AssertionError("batch fallback should not run when single-shot succeeds")
+
+    monkeypatch.setattr(concept_explorer, "complete_json", fake_complete_json)
+    monkeypatch.setattr(
+        concept_explorer,
+        "get_task_llm_route",
+        lambda prefix, client: LLMRoute("chat", client, "test-concept-model"),
+    )
+
+    explorer = MentatConceptExplorer(ExplodingClient())
+    monkeypatch.setattr(explorer, "_batch_generate_child_concepts", fail_batch)
+
+    web = explorer.explore_concept("Personal AI", depth=2, max_concepts=2)
+
+    assert len(calls) == 1
+    assert "Local Models" in web.nodes
+    assert "LoRA Fine-Tuning" in web.nodes
+    assert web.nodes["Local Models"].depth == 1
+    assert web.nodes["LoRA Fine-Tuning"].depth == 2
+    assert web.nodes["LoRA Fine-Tuning"].parent == "Local Models"
+
+
+def test_explore_concept_falls_back_to_batch_when_single_shot_fails(monkeypatch):
+    batch_calls = []
+
+    def failing_single_shot(*args, **kwargs):
+        raise ValueError("bad json")
+
+    def fake_batch(parent_concepts, depth, max_concepts, user_knowledge_context, existing_concepts=None):
+        batch_calls.append(depth)
+        return {
+            parent.name: [{"name": f"{parent.name} Child {depth}", "domain": "tech"}]
+            for parent in parent_concepts
+        }
+
+    monkeypatch.setattr(concept_explorer, "complete_json", failing_single_shot)
+    monkeypatch.setattr(
+        concept_explorer,
+        "get_task_llm_route",
+        lambda prefix, client: LLMRoute("chat", client, "test-concept-model"),
+    )
+
+    explorer = MentatConceptExplorer(ExplodingClient())
+    monkeypatch.setattr(explorer, "_batch_generate_child_concepts", fake_batch)
+
+    web = explorer.explore_concept("Mentat", depth=2, max_concepts=1)
+
+    assert batch_calls == [1, 2]
+    assert "Mentat Child 1" in web.nodes
+    assert "Mentat Child 1 Child 2" in web.nodes

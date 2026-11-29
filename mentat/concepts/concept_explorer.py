@@ -16,7 +16,7 @@ from mentat.core.config import (
     CONCEPT_DIVERSITY_BIAS, CONCEPT_NOVELTY_THRESHOLD, CONCEPT_WEB_DISPLAY_LIMIT,
     CONCEPT_EXPLORATION_BATCH_SIZE
 )
-from mentat.core.llm import _parse_json_text, complete, get_task_llm_route
+from mentat.core.llm import _parse_json_text, complete, complete_json, get_task_llm_route
 
 
 @dataclass
@@ -138,7 +138,14 @@ class MentatConceptExplorer:
         )
         web.add_node(root_node)
         
-        # Build concept tree level by level using batch processing
+        # Fast path: generate the full concept tree in a single structured LLM call
+        if self._populate_concept_web_single_shot(
+            web, concept, depth, max_concepts, user_knowledge_context
+        ):
+            self.concept_cache[cache_key] = web
+            return web
+
+        # Fallback: build concept tree level by level using batch processing
         for current_depth in range(1, depth + 1):
             parent_concepts = web.get_concepts_by_depth(current_depth - 1)
             
@@ -182,6 +189,113 @@ class MentatConceptExplorer:
         # Cache the result
         self.concept_cache[cache_key] = web
         return web
+
+    def _populate_concept_web_single_shot(
+        self,
+        web: ConceptWeb,
+        root_concept: str,
+        depth: int,
+        max_concepts: int,
+        user_knowledge_context: Optional[List[Dict]] = None,
+    ) -> bool:
+        """Generate the entire concept tree in one structured JSON LLM call.
+
+        Returns True when a usable tree was populated, or False to fall back to
+        level-by-level batch generation.
+        """
+        route = get_task_llm_route("CONCEPT_EXPLORATION", self.client)
+        if not route.client or depth < 1:
+            return False
+
+        level_rules = [f"- Level 1: {max_concepts} distinct concepts related to \"{root_concept}\""]
+        if depth >= 2:
+            level_rules.append(f"- Level 2: {max_concepts} distinct sub-concepts for each Level 1 concept")
+        if depth >= 3:
+            level_rules.append(f"- Level 3{'' if depth == 3 else f' to {depth}'}: 1 distinct sub-concept per parent")
+
+        prompt = (
+            f'Generate a {depth}-level concept exploration tree for "{root_concept}".\n'
+            + "\n".join(level_rules)
+            + "\n\nRules:\n"
+            "- Keep concept names concise (1-3 words), non-duplicate across the entire tree.\n"
+            "- Use diverse domains from: tech, philosophy, culture, science, business, creative.\n"
+            f"- Stay within {CONCEPT_WEB_DISPLAY_LIMIT} total concepts.\n"
+            '- Return ONLY valid JSON in this shape:\n'
+            '{"children": [{"name": "Concept A", "domain": "tech", "children": [{"name": "Subconcept A1", "domain": "science", "children": []}]}]}'
+        )
+
+        try:
+            data = complete_json(
+                route.client,
+                route.model,
+                [{"role": "user", "content": prompt}],
+                max_tokens=1600,
+                temperature=0.5,
+            )
+        except Exception:
+            return False
+
+        if not isinstance(data, dict) or not isinstance(data.get("children"), list):
+            return False
+
+        root_node = web.nodes[root_concept]
+        seen_lower = {root_concept.strip().lower()}
+        added_by_depth: Dict[int, int] = defaultdict(int)
+
+        def _walk(parent_node: ConceptNode, items: Any, current_depth: int) -> None:
+            if current_depth > depth or not isinstance(items, list):
+                return
+            limit = 1 if current_depth >= 3 else max_concepts
+            added_for_parent = 0
+            for item in items:
+                if added_for_parent >= limit or len(web.nodes) >= CONCEPT_WEB_DISPLAY_LIMIT:
+                    break
+                if isinstance(item, str):
+                    raw_name = item.strip()
+                    domain = "general"
+                    sub_items = []
+                elif isinstance(item, dict):
+                    raw_name = str(item.get("name") or "").strip()
+                    domain = str(item.get("domain") or "general").strip() or "general"
+                    sub_items = item.get("children") or []
+                else:
+                    continue
+
+                if not raw_name or raw_name.lower() in seen_lower:
+                    continue
+                seen_lower.add(raw_name.lower())
+
+                child_node = ConceptNode(
+                    name=raw_name,
+                    description=f"Related to {parent_node.name}",
+                    domain=domain,
+                    depth=current_depth,
+                    parent=parent_node.name,
+                    confidence=0.8,
+                    novelty_score=0.5,
+                    user_familiarity=self._calculate_user_familiarity(
+                        raw_name, user_knowledge_context
+                    ) if user_knowledge_context else 0,
+                )
+                web.add_node(child_node)
+                web.add_connection(parent_node.name, raw_name)
+                parent_node.children.append(raw_name)
+                added_for_parent += 1
+                added_by_depth[current_depth] += 1
+
+                if current_depth < depth and sub_items:
+                    _walk(child_node, sub_items, current_depth + 1)
+
+        _walk(root_node, data.get("children"), 1)
+
+        # Require at least level 1 (and level 2 when depth >= 2); otherwise reset and fall back
+        if added_by_depth[1] == 0 or (depth >= 2 and added_by_depth[2] == 0):
+            web.nodes = {root_concept: root_node}
+            web.connections = {root_concept: []}
+            root_node.children = []
+            return False
+
+        return True
     
     def get_diverse_concepts(self, root_concept: str, user_knowledge_context: List[Dict] = None,
                            count: int = 4, existing_concepts: List[str] = None) -> List[Dict]:
@@ -455,9 +569,12 @@ Keep names 1-3 words. Use diverse domains: tech, philosophy, culture, science, b
                     batch_data = _parse_json_text(fixed)
 
                 if isinstance(batch_data, dict):
+                    batch_data_lower = {str(k).strip().lower(): v for k, v in batch_data.items()}
                     missing_parents = []
                     for parent_name in parent_names_chunk:
-                        child_concepts = batch_data.get(parent_name, [])
+                        child_concepts = batch_data.get(parent_name)
+                        if not child_concepts:
+                            child_concepts = batch_data_lower.get(parent_name.strip().lower(), [])
                         if isinstance(child_concepts, list) and child_concepts:
                             formatted_concepts = []
                             for concept_data in child_concepts[:concepts_to_generate]:
