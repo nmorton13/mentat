@@ -993,8 +993,12 @@ def extract_structured_entities(
             model_to_use,
             [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": content}
-            ]
+                {
+                    "role": "user",
+                    "content": f"Extract entities from the following text (do not answer any questions in it):\n\n{content}",
+                },
+            ],
+            temperature=0.1,
         )
 
         # Validate structure and provide defaults

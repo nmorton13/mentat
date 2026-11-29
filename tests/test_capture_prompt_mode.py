@@ -57,3 +57,29 @@ def test_analyze_capture_content_uses_configured_prompt_mode(monkeypatch):
     assert result["type"] == "status"
     assert len(captured_messages) == 1
     assert captured_messages[0][0]["content"] == _CAPTURE_ANALYSIS_MENTAT_CAPTURE_PROMPT
+
+
+def test_extract_structured_entities_wraps_question_input(monkeypatch):
+    captured_messages = []
+
+    def fake_complete_json(client, model, messages, **kwargs):
+        captured_messages.append(messages)
+        return {
+            "people": ["Mike Duncan"],
+            "projects": ["History of Rome"],
+            "concepts": ["Pax Romana"],
+        }
+
+    monkeypatch.setattr(ai, "complete_json", fake_complete_json)
+    monkeypatch.setattr(ai, "_cache_get", lambda key: None)
+    monkeypatch.setattr(ai, "_cache_set", lambda key, val: None)
+
+    question = "What did Mike Duncan say about the Pax Romana in History of Rome?"
+    entities = ai.extract_structured_entities(question, client=MagicMock())
+
+    assert entities["people"] == ["Mike Duncan"]
+    assert entities["projects"] == ["History of Rome"]
+    assert len(captured_messages) == 1
+    user_msg = captured_messages[0][1]["content"]
+    assert "do not answer any questions" in user_msg
+    assert question in user_msg
